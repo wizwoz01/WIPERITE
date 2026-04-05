@@ -5,7 +5,7 @@
  * Authors: Ricardo C. 12-17-2025
  * Team 9
  */
-
+#include <stddef.h>   // for NULL
 #include <stdint.h>
 #include <stdbool.h>
 #include "UART0.h"
@@ -28,9 +28,9 @@ volatile uint32_t System_ms = 0;
 #define ANGLE_STEP 5
 
 /* Per-servo current angle state (0-180). Kept in sync by commands and on Home. */
-static int baseAngle = 90;
-static int armAngle = 110;
-static int penAngle = 90;
+static int baseAngle = 180;
+static int armAngle = 0;
+static int penAngle = 180;
 static int eraserAngle = 90;
 // write mode flag: 0 = normal, 1 = write-mode active
 static volatile uint8_t write_mode = 0;
@@ -50,6 +50,8 @@ static void show_menu(void){
 	UART0_OutString((uint8_t *)"H/h : Home arm (pen/eraser up, mid angles)\r\n");
 	UART0_OutString((uint8_t *)"M/m : Show this menu\r\n");
 	UART0_OutString((uint8_t *)"T/t : PCA9685 register test (prints MODE1/PRESCALE, toggles CH8)\r\n");
+	UART0_OutString((uint8_t *)"P/p : Print current BASE/ARM/PEN angles\r\n");
+	UART0_OutString((uint8_t *)"V/v : Dump mapping samples (corners + center)\r\n");
 	UART0_OutString((uint8_t *)"\r\nAwaiting command> ");
 }
 
@@ -107,10 +109,9 @@ int main(void){
 	}
 	WritingArm_Home();
 
-	/* initialize local angle state to match WritingArm_Home() */
-	baseAngle = 90;
-	armAngle = 110;
-	penAngle = 90;
+	baseAngle = 180;
+	armAngle = 0;
+	penAngle = 180;
 	eraserAngle = 0;
 
 	show_menu();
@@ -124,10 +125,10 @@ int main(void){
 				ButtonLED_SetColor(1,0,0); // indicate write mode (red)
 				UART0_OutString((uint8_t *)"\r\nEntering WRITE mode. Press button again to exit.\r\n");
 				WritingArm_Home();
-				/* keep local state consistent with homing: base stays 90, arm 110, pen fully up */
-				baseAngle = 90;
-				armAngle = 110;
-				penAngle = 90;
+				/* keep local state consistent with homing: base set to 180, arm 0, pen fully up */
+				baseAngle = 180;
+				armAngle = 0;
+				penAngle = 180;
 				eraserAngle = 0;
 				UART0_OutString((uint8_t *)"Write> ");
 			} else {
@@ -135,9 +136,9 @@ int main(void){
 				UART0_OutString((uint8_t *)"\r\nExiting WRITE mode.\r\n");
 				WritingArm_Home();
 				/* keep local state consistent with homing */
-				baseAngle = 90;
-				armAngle = 110;
-				penAngle = 90;
+				baseAngle = 180;
+				armAngle = 0;
+				penAngle = 180;
 				eraserAngle = 0;
 				show_menu();
 			}
@@ -157,9 +158,9 @@ int main(void){
 					UART0_OutString((uint8_t *)"\r\nWrite mode canceled by button.\r\n");
 					WritingArm_Home();
 					/* keep local state consistent with homing */
-					baseAngle = 90;
-					armAngle = 110;
-					penAngle = 90;
+					baseAngle = 180;
+					armAngle = 0;
+					penAngle = 180;
 					eraserAngle = 0;
 					show_menu();
 					break;
@@ -252,12 +253,28 @@ int main(void){
 				WritingArm_SetServoAngle(PEN_CH, penAngle);
 			} break;
 
+
+			case 'P': case 'p':{
+				UART0_OutString((uint8_t *)"Angles: BASE=");
+				UART0_OutUDec((uint32_t)baseAngle);
+				UART0_OutString((uint8_t *)" ARM=");
+				UART0_OutUDec((uint32_t)armAngle);
+				UART0_OutString((uint8_t *)" PEN=");
+				UART0_OutUDec((uint32_t)penAngle);
+				UART0_OutString((uint8_t *)"\r\n");
+			} break;
+
+			case 'V': case 'v':{
+				UART0_OutString((uint8_t *)"Dumping mapping samples...\r\n");
+				WritingArm_DumpMappingSamples();
+			} break;
+
 			case 'H': case 'h':{
 				WritingArm_Home();
 				/* keep local state in sync with home positions */
-				baseAngle = 90;
-				armAngle = 110;
-				penAngle = 90;
+				baseAngle = 180;
+				armAngle = 0;
+				penAngle = 180;
 				eraserAngle = 0;
 				/* set CH8(TEST), ensure it's cleared when homing */
 				PCA9685_SetPin(0x40, 8, 0, 0);
@@ -294,11 +311,12 @@ int main(void){
 
 		// small sleep to allow other interrupts and avoid busy spin
 		SysTick_Wait(5 * T1ms);
-		// update millisecond tick (matches the 5ms sleep above)
+		// update millisecond tick 
 		System_ms += 5;
 	}
 
 	// never reached
 	return 0;
 }
+
 

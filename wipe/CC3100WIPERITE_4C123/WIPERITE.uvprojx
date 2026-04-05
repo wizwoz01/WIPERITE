@@ -516,9 +516,14 @@
               <FilePath>.\I2C.c</FilePath>
             </File>
             <File>
-              <FileName>writing_arm.c</FileName>
+              <FileName>util.c</FileName>
               <FileType>1</FileType>
-              <FilePath>.\writing_arm.c</FilePath>
+              <FilePath>.\util.c</FilePath>
+            </File>
+            <File>
+              <FileName>Board_Servos.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\Board_Servos.c</FilePath>
             </File>
             <File>
               <FileName>PCA9685.c</FileName>
@@ -526,14 +531,9 @@
               <FilePath>.\PCA9685.c</FilePath>
             </File>
             <File>
-              <FileName>util.c</FileName>
+              <FileName>writing_arm.c</FileName>
               <FileType>1</FileType>
-              <FilePath>.\util.c</FilePath>
-            </File>
-            <File>
-              <FileName>motor_drawing.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>.\motor_drawing.c</FilePath>
+              <FilePath>.\writing_arm.c</FilePath>
             </File>
           </Files>
         </Group>

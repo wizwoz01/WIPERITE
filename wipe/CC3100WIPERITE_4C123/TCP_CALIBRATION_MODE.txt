@@ -1,0 +1,66 @@
+TCP calibration mode
+====================
+
+Enter arm mode:
+- send backtick: `
+
+Toggle calibration mode:
+- send ~
+
+While in arm mode, you can still use:
+- W/S base servo
+- A/D arm servo
+- J/K pen servo
+- N/M eraser servo
+- H home
+- P print live angles
+
+Calibration-specific quick keys (only when calibration mode is ON):
+- Z/X decrement/increment base zero
+- C/G decrement/increment arm zero
+
+Line-based calibration commands
+-------------------------------
+Start a command with ':' and press Enter / CRLF.
+
+Examples:
+:help
+:show
+:zero base 93
+:zero arm 88
+:sign base -1
+:sign arm 1
+:homebase 95
+:homearm 90
+:homehere
+:penup 180
+:pendown 55
+:eraserup 0
+:eraserdown 90
+:test base 120
+:test arm 70
+:test pen 160
+:test eraser 45
+:nudge base 5
+:nudge arm -3
+:save
+:load
+:defaults
+
+EEPROM persistence
+------------------
+- :save writes the current calibration to TM4C EEPROM
+- :load restores it from EEPROM
+- calibration is also auto-loaded at boot if a valid record exists
+
+Suggested tuning flow
+---------------------
+1. Enter arm mode with `
+2. Toggle calibration mode with ~
+3. Use :test base <deg> and :test arm <deg> to find safe ranges
+4. Set :zero base <deg> and :zero arm <deg>
+5. Fix joint direction with :sign base +/-1 and :sign arm +/-1
+6. Set :homehere once the pose is a safe neutral pose
+7. Tune :penup / :pendown and :eraserup / :eraserdown
+8. Use :save
+9. Reboot and verify with :load or :show

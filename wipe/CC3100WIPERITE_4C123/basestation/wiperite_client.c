@@ -6,6 +6,10 @@
 // Enhancements:
 // - ncurses TUI with status, last command, server messages (disable with NO_CURSES=1)
 // - Auto-reconnect on socket drop with exponential backoff, preserves UI
+//
+// Arm mode (toggled by backtick ` over TCP):
+//   WASD = servo steps (W/S=base, A/D=arm), J/K=pen, H=home, P=angles, V=map dump
+//   #<string>\n = send draw string to WritingArm_DrawString
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -39,7 +43,10 @@ static struct termios orig_termios;
 static bool raw_enabled = false;
 #endif
 static volatile sig_atomic_t g_stop = 0;
-static bool g_draw_mode = false;  // Track if we're in motor drawing mode
+static bool g_arm_mode = false;  // Track if we're in arm servo mode (server toggled by backtick)
+static bool g_draw_str_mode = false; // accumulating a #<string> draw command
+static bool g_cal_mode = false;      // calibration mode on server (toggled by ~ while in arm mode)
+static bool g_cal_cmd_mode = false;  // accumulating a :<command> line for calibration
 
 // --- small send helpers ---
 static int send_buf(int sock, const char *buf, size_t len){
@@ -65,7 +72,10 @@ typedef struct {
     char last_key; // last raw key pressed (to distinguish Space vs b/B when both map to 'S')
     char last_server_msg[128];
     bool connected;
-    bool draw_mode; // local tracking of draw mode state
+    bool arm_mode;       // mirrors g_arm_mode; true = arm servo mode
+    bool draw_str_mode;  // true = sending a #<string> draw command
+    bool cal_mode;       // true = calibration mode active on server
+    bool cal_cmd_mode;   // true = sending a :<command> line
 } AppState;
 
 typedef struct {
@@ -106,14 +116,12 @@ typedef struct {
 
 static void keymap_init_defaults(KeyMap *km) {
     memset(km->map, 0, sizeof(km->map));
-    // Default bindings
+    // --- Motor mode bindings (active when g_arm_mode == false) ---
     km->map[(unsigned char)'w'] = 'F'; km->map[(unsigned char)'W'] = 'F';
     km->map[(unsigned char)'s'] = 'B'; km->map[(unsigned char)'S'] = 'B';
     km->map[(unsigned char)'a'] = 'L'; km->map[(unsigned char)'A'] = 'L';
     km->map[(unsigned char)'d'] = 'R'; km->map[(unsigned char)'D'] = 'R';
-    // Space = Stop using 'S' to match legacy server behavior
-    km->map[(unsigned char)' '] = 'S';
-    // Square on b/B by default, sending 'S' (server interprets this accordingly)
+    km->map[(unsigned char)' '] = 'S'; // Space = Stop
     km->map[(unsigned char)'b'] = 'S'; km->map[(unsigned char)'B'] = 'S';
     km->map[(unsigned char)'u'] = 'U'; km->map[(unsigned char)'U'] = 'U';
     km->map[(unsigned char)'j'] = 'D'; km->map[(unsigned char)'J'] = 'D';
@@ -121,8 +129,8 @@ static void keymap_init_defaults(KeyMap *km) {
     km->map[(unsigned char)'c'] = 'C'; km->map[(unsigned char)'C'] = 'C';
     km->map[(unsigned char)'z'] = 'Z'; km->map[(unsigned char)'Z'] = 'Z';
     km->map[(unsigned char)'q'] = 'Q'; km->map[(unsigned char)'Q'] = 'Q';
-    // Motor drawing mode toggle (~ or `)
-    km->map[(unsigned char)'~'] = '~'; km->map[(unsigned char)'`'] = '~';
+    // Backtick toggles arm mode on the server (` is the real toggle)
+    km->map[(unsigned char)'`'] = '`';
 }
 
 static int keymap_set(KeyMap *km, const char *spec) {
@@ -131,7 +139,7 @@ static int keymap_set(KeyMap *km, const char *spec) {
     if (!colon || colon == spec || colon[1] == '\0') return -1;
     unsigned char key = (unsigned char)spec[0];
     unsigned char cmd = (unsigned char)colon[1];
-    const char *valid = "FBLRSUD8CZQHPE~!@#$%^&*+-<>"; // include draw mode cmds (P=pen, E=eraser, H=home)
+    const char *valid = "FBLRSUD8CZQHPEVMN~!@#$%^&*+-<>"; // include arm/calibration commands
     if (!strchr(valid, (cmd >= 'a' && cmd <= 'z') ? (cmd - 32) : cmd)) return -2;
     if (cmd >= 'a' && cmd <= 'z') cmd -= 32; // uppercase
     km->map[key] = cmd;
@@ -194,37 +202,32 @@ static void usage(const char *prog) {
     fputs("  --vsize WxH             ST7735 target size (default 128x160)\n", stderr);
     fputs("  --vfps N                Max video FPS (default 10)\n", stderr);
     fputs("  --rotate                Rotate video 90 degrees\n\n", stderr);
-    fputs("Interactive controls (no -c):\n", stderr);
+    fputs("Interactive controls -- MOTOR MODE (default):\n", stderr);
     fputs("  w or Up Arrow     -> F (Forward)\n", stderr);
     fputs("  s or Down Arrow   -> B (Back)\n", stderr);
     fputs("  a or Left Arrow   -> L (Left)\n", stderr);
     fputs("  d or Right Arrow  -> R (Right)\n", stderr);
     fputs("  space             -> S (Stop)\n", stderr);
-    fputs("  u                 -> U (Speed Up / lift)\n", stderr);
-    fputs("  j                 -> D (Slow Down / lower)\n", stderr);
+    fputs("  u                 -> U (Speed Up)\n", stderr);
+    fputs("  j                 -> D (Slow Down)\n", stderr);
     fputs("  8                 -> 8 (custom)\n", stderr);
     fputs("  c                 -> C (custom)\n", stderr);
     fputs("  z                 -> Z (custom)\n", stderr);
-    fputs("  q                 -> Q (quit)\n\n", stderr);
-    fputs("Motor Drawing Mode (~ to toggle):\n", stderr);
-    fputs("  ~ or `            -> Enter/exit draw mode\n", stderr);
-    fputs("  A-Z               -> Draw that letter\n", stderr);
-    fputs("  0-9               -> Draw that digit\n", stderr);
-    fputs("  !                 -> Square shape\n", stderr);
-    fputs("  @                 -> Triangle shape\n", stderr);
-    fputs("  #                 -> Circle shape\n", stderr);
-    fputs("  $                 -> Star shape\n", stderr);
-    fputs("  %                 -> ZigZag shape\n", stderr);
-    fputs("  ^                 -> Figure-8 shape\n", stderr);
-    fputs("  &                 -> Heart shape\n", stderr);
-    fputs("  *                 -> Diamond shape\n", stderr);
-    fputs("  P                 -> Select pen tool\n", stderr);
-    fputs("  E                 -> Select eraser tool\n", stderr);
-    fputs("  H                 -> Return to home position\n", stderr);
-    fputs("  k twice           -> Sweep CH0 (debug)\n", stderr);
-    fputs("  +/-               -> Increase/decrease scale\n", stderr);
-    fputs("  </> or ,/.        -> Decrease/increase speed\n", stderr);
-    fputs("  ESC or Q          -> Exit draw mode\n\n", stderr);
+    fputs("  q                 -> Q (quit)\n", stderr);
+    fputs("  `                 -> Enter ARM mode\n\n", stderr);
+    fputs("Interactive controls -- ARM SERVO MODE (toggled by backtick `):\n", stderr);
+    fputs("  W / S             -> Base servo +/- 5 degrees\n", stderr);
+    fputs("  A / D             -> Arm (forearm) servo +/- 5 degrees\n", stderr);
+    fputs("  J / K             -> Pen servo +/- 5 degrees\n", stderr);
+    fputs("  N / M             -> Eraser servo +/- 5 degrees\n", stderr);
+    fputs("  H                 -> Home all servos\n", stderr);
+    fputs("  P                 -> Print current servo angles over UART\n", stderr);
+    fputs("  V                 -> Dump angle-to-position mapping samples\n", stderr);
+    fputs("  ~                 -> Toggle TCP calibration mode\n", stderr);
+    fputs("  :<cmd> Enter      -> Send calibration command (ex: :show, :zero base 93)\n", stderr);
+    fputs("  #<string> Enter   -> Draw that string with the writing arm\n", stderr);
+    fputs("  `                 -> Exit ARM mode, return to motor mode\n", stderr);
+    fputs("  Q                 -> Quit (always works)\n\n", stderr);
     fputs("Runtime toggles:\n", stderr);
     fputs("  t                 Toggle Auto (tracking guidance) ON/OFF\n", stderr);
     fputs("  v                 Toggle Video streaming ON/OFF\n\n", stderr);
@@ -284,41 +287,70 @@ static int connect_with_timeout(const char *ip, uint16_t port, int timeout_sec) 
     return sock;
 }
 
+
+static int send_line_mode_char(int sock, int ch){
+    if (ch < 0 || ch > 255) return 0;
+    return send_char(sock, (char)ch);
+}
+
+static void clear_line_modes(AppState *st) {
+    g_draw_str_mode = false;
+    g_cal_cmd_mode = false;
+    if (st) {
+        st->draw_str_mode = false;
+        st->cal_cmd_mode = false;
+    }
+}
+
+static void sync_modes_to_state(AppState *st) {
+    if (!st) return;
+    st->arm_mode = g_arm_mode;
+    st->draw_str_mode = g_draw_str_mode;
+    st->cal_mode = g_cal_mode;
+    st->cal_cmd_mode = g_cal_cmd_mode;
+}
+
 static char map_key(const KeyMap *km, unsigned char k, const unsigned char *esc_seq, size_t esc_len) {
-    // Arrow keys produce ESC [ A/B/C/D
+    // Arrow keys: ignored in arm mode; mapped to movement in motor mode
     if (k == '\x1b' && esc_len >= 2 && esc_seq[0] == '[') {
+        if (g_arm_mode) return 0; // server drops arrow keys in arm mode
         unsigned char code = esc_seq[1];
         if (code == 'A') return 'F'; // Up
         if (code == 'B') return 'B'; // Down
         if (code == 'C') return 'R'; // Right
         if (code == 'D') return 'L'; // Left
     }
-    
-    // Draw mode toggle always works
-    if (k == '~' || k == '`') return '~';
-    
-    // In draw mode, pass through letters, digits, shapes, and control chars directly
-    if (g_draw_mode) {
-        // Letters for drawing
-        if ((k >= 'A' && k <= 'Z') || (k >= 'a' && k <= 'z')) return (char)k;
-        // Digits for drawing
-        if (k >= '0' && k <= '9') return (char)k;
-        // Shape characters
-        if (k == '!' || k == '@' || k == '#' || k == '$' || 
-            k == '%' || k == '^' || k == '&' || k == '*') return (char)k;
-        // Scale controls
-        if (k == '+' || k == '=' || k == '-' || k == '_') return (char)k;
-        // Speed controls
-        if (k == '>' || k == '.' || k == '<' || k == ',') return (char)k;
-        // Space = stop in draw mode
-        if (k == ' ') return ' ';
-        // ESC exits draw mode (send to server)
-        if (k == 27) return 27;
-        // Q/q also exits draw mode
+
+    // Backtick always toggles arm mode (server uses '`')
+    if (k == '`') return '`';
+
+    // In arm mode: pass through servo step keys and draw/calibration triggers as-is
+    if (g_arm_mode) {
+        if (k == '#') return '#';
+        if (k == ':') return ':';
+        if (k == '~') return '~';
+        if (k == 'W' || k == 'w') return 'W';
+        if (k == 'A' || k == 'a') return 'A';
+        if (k == 'S' || k == 's') return 'S';
+        if (k == 'D' || k == 'd') return 'D';
+        if (k == 'J' || k == 'j') return 'J';
+        if (k == 'K' || k == 'k') return 'K';
+        if (k == 'N' || k == 'n') return 'N';
+        if (k == 'M' || k == 'm') return 'M';
+        if (k == 'H' || k == 'h') return 'H';
+        if (k == 'P' || k == 'p') return 'P';
+        if (k == 'V' || k == 'v') return 'V';
+        if (g_cal_mode) {
+            if (k == 'Z' || k == 'z') return 'Z';
+            if (k == 'X' || k == 'x') return 'X';
+            if (k == 'C' || k == 'c') return 'C';
+            if (k == 'G' || k == 'g') return 'G';
+        }
         if (k == 'Q' || k == 'q') return 'Q';
+        return 0;
     }
-    
-    // Configured direct mapping (normal mode)
+
+    // Motor mode: configured direct mapping
     return km->map[k]; // 0 if unmapped -> ignore
 }
 
@@ -341,67 +373,67 @@ static void ui_shutdown(void) {
 static void ui_draw(const AppState *st) {
     int rows, cols; getmaxyx(stdscr, rows, cols);
     erase();
-    mvprintw(0, 0, "WIPERITE Base Station  |  Target %s:%u  |  Status: %s  |  Reconnects: %d  |  DrawMode: %s",
+    mvprintw(0, 0, "WIPERITE Base Station  |  Target %s:%u  |  Status: %s  |  Reconnects: %d  |  Mode: %s",
              st->ip, st->port, st->connected ? "CONNECTED" : "OFFLINE", st->reconnects,
-             g_draw_mode ? "ON" : "OFF");
+             g_arm_mode ? (g_cal_cmd_mode ? (g_cal_mode ? "ARM(CAL-LINE)" : "ARM(LINE)") : (g_draw_str_mode ? "ARM(DRAW)" : (g_cal_mode ? "ARM(CAL)" : "ARM"))) : "MOTOR");
     mvhline(1, 0, '-', cols);
-    if (g_draw_mode) {
-        mvprintw(2, 0, "DRAW MODE: A-Z=letters, 0-9=digits, !@#$%%^&*=shapes, P=pen, E=eraser, H=home, +/-=scale, <>=speed, Q=exit");
+    if (g_arm_mode) {
+        if (g_draw_str_mode) {
+            mvprintw(2, 0, "ARM DRAW: type string and press Enter to draw -- ESC to cancel");
+        } else if (g_cal_cmd_mode) {
+            mvprintw(2, 0, "CAL CMD: type :command and press Enter -- ESC to cancel");
+        } else if (g_cal_mode) {
+            mvprintw(2, 0, "ARM CAL: W/S base, A/D arm, J/K pen, N/M eraser, Z/X base0, C/G arm0, :cmd, ~=exit cal");
+        } else {
+            mvprintw(2, 0, "ARM MODE: W/S=base, A/D=arm, J/K=pen, N/M=eraser, ~=cal, :cmd, #<str>Enter=draw | `=exit");
+        }
     } else {
-        mvprintw(2, 0, "Controls: WASD/Arrows move, Space=Stop, U/J speed, Q quit | ~ = Enter Draw Mode");
+        mvprintw(2, 0, "MOTOR MODE: WASD/Arrows=move, Space=Stop, U/J speed, Q=quit | `=Enter ARM mode");
     }
-    mvprintw(3, 0, "Draw shapes: !=Square @=Triangle #=Circle $=Star %%=ZigZag ^=Fig8 &=Heart *=Diamond");
     const char *label = "-";
     switch (st->last_cmd) {
         case 'F': label = "Forward"; break;
         case 'B': label = "Back"; break;
         case 'L': label = "Left"; break;
         case 'R': label = "Right"; break;
-        case 's': label = "Stop"; break; // backward compatibility if sent
-        case 'S':
-            if (st->last_key == ' ') label = "Stop"; // space sent 'S'
-            else if (st->last_key == 'b' || st->last_key == 'B') label = "Square"; // b/B sent 'S'
-            else label = "S";
-            break;
+        case 'S': label = "Stop"; break;
+        case 's': label = "Stop"; break;
         case 'U': label = "SpeedUp"; break;
         case 'D': label = "SlowDown"; break;
         case '8': label = "Eight"; break;
         case 'C': label = "Custom C"; break;
         case 'Z': label = "Custom Z"; break;
         case 'Q': label = "Quit"; break;
-        case '~': label = "DrawMode"; break;
-        case '!': label = "Square"; break;
-        case '@': label = "Triangle"; break;
-        case '#': label = "Circle"; break;
-        case '$': label = "Star"; break;
-        case '%': label = "ZigZag"; break;
-        case '^': label = "Figure8"; break;
-        case '&': label = "Heart"; break;
-        case '*': label = "Diamond"; break;
-        case 'P': label = "Pen"; break;
-        case 'E': label = "Eraser"; break;
+        case '`': label = "ToggleArmMode"; break;
+        // Arm servo commands
+        case 'W': label = "Base+"; break;
+        case 'A': label = "Arm+"; break;
+        case 'K': label = "Pen-"; break;
+        case 'J': label = "Pen+"; break;
         case 'H': label = "Home"; break;
-        case '+': label = "Scale+"; break;
-        case '-': label = "Scale-"; break;
-        case '>': case '.': label = "Speed+"; break;
-        case '<': case ',': label = "Speed-"; break;
+        case 'P': label = "PrintAngles"; break;
+        case 'V': label = "DumpMap"; break;
+        case 'N': label = "Eraser+"; break;
+        case 'M': label = "Eraser-"; break;
+        case 'X': label = "BaseZero+"; break;
+        case 'G': label = "ArmZero+"; break;
+        case '~': label = "ToggleCalMode"; break;
+        case ':': label = "CalCmdStart"; break;
+        case '#': label = "DrawStrStart"; break;
         default:
-            // Check if it's a letter/digit for draw mode
-            if ((st->last_cmd >= 'A' && st->last_cmd <= 'Z') ||
-                (st->last_cmd >= 'a' && st->last_cmd <= 'z') ||
-                (st->last_cmd >= '0' && st->last_cmd <= '9')) {
-                label = "Draw";
-            } else {
-                label = "-";
-            }
+            if (g_arm_mode && ((st->last_cmd == 'S') || (st->last_cmd == 's'))) { label = "Base-"; break; }
+            if (g_arm_mode && ((st->last_cmd == 'D') || (st->last_cmd == 'd'))) { label = "Arm-"; break; }
+            if (g_arm_mode && ((st->last_cmd == 'Z') || (st->last_cmd == 'z'))) { label = "BaseZero-"; break; }
+            if (g_arm_mode && ((st->last_cmd == 'C') || (st->last_cmd == 'c'))) { label = "ArmZero-"; break; }
+            label = "-";
             break;
     }
     if (st->last_cmd) {
-    mvprintw(5, 0, "Last command: %s (%c)", label, st->last_cmd);
+        mvprintw(4, 0, "Last command: %s (%c)", label, st->last_cmd);
     } else {
-        mvprintw(5, 0, "Last command: -");
+        mvprintw(4, 0, "Last command: -");
     }
-    mvprintw(7, 0, "Server: %s", st->last_server_msg[0] ? st->last_server_msg : "<none>");
+    mvprintw(6, 0, "Server: %s", st->last_server_msg[0] ? st->last_server_msg : "<none>");
     mvprintw(rows - 1, 0, "Press Q to quit");
     refresh();
 }
@@ -426,6 +458,7 @@ static int interactive_session(AppState *st, const KeyMap *km) {
     ui_draw(st);
 #else
     printf("Connected. Interactive control ready. Press 'q' to quit.\n");
+    printf("Motor mode active. Press ` to enter arm servo mode.\n");
 #endif
 
     // Try to read greeting without blocking the loop
@@ -444,11 +477,13 @@ static int interactive_session(AppState *st, const KeyMap *km) {
 #endif
     }
 
+    // Draw-string input buffer (for arm mode #<string>\n)
+    static char ds_buf[128];
+    static int  ds_len = 0;
+
 #ifdef NO_CURSES
     enable_raw_mode();
     atexit(disable_raw_mode);
-    unsigned char esc_buf[8] = {0};
-    size_t esc_len = 0; bool in_escape = false;
 #endif
 
     while (!g_stop) {
@@ -487,7 +522,7 @@ static int interactive_session(AppState *st, const KeyMap *km) {
 #else
             printf("%s", rbuf); fflush(stdout);
 #endif
-    }
+        }
 
         // Process keyboard
 #ifndef NO_CURSES
@@ -495,70 +530,74 @@ static int interactive_session(AppState *st, const KeyMap *km) {
             int ch = ui_get_key();
             if (ch == ERR) break;
             char cmd = 0;
-            int arrow = 0;
+
+            // In draw-string accumulation mode: handle raw text + Enter/ESC
+            if (g_draw_str_mode) {
+                if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
+                    // Send newline to terminate the draw string on server
+                    if (send_char(st->sock, '\n') != 0) return -1;
+                    g_draw_str_mode = false; st->draw_str_mode = false;
+                    ds_len = 0;
+                    st->last_cmd = '\n';
+                    ui_draw(st);
+                } else if (ch == 27 || ch == KEY_BACKSPACE || ch == 127) {
+                    // ESC cancels: send a newline to flush the incomplete buffer safely
+                    if (send_char(st->sock, '\n') != 0) return -1;
+                    g_draw_str_mode = false; st->draw_str_mode = false;
+                    ds_len = 0;
+                    ui_draw(st);
+                } else if (ch >= 0x20 && ch <= 0x7e && ds_len < (int)(sizeof(ds_buf)-1)) {
+                    ds_buf[ds_len++] = (char)ch;
+                    if (send_char(st->sock, (char)ch) != 0) return -1;
+                }
+                continue;
+            }
+
+            // Arrow keys
             switch (ch) {
                 case KEY_UP:
-                    if(g_draw_mode){
-                        (void)send_buf(st->sock, "\x1b[A", 3);
-                        st->last_cmd = '^';
-                        st->last_key = 0;
-                        ui_draw(st);
-                        continue;
-                    }
-                    cmd = 'F'; arrow = 1; break;
+                    if (!g_arm_mode) { cmd = 'F'; } break;
                 case KEY_DOWN:
-                    if(g_draw_mode){
-                        (void)send_buf(st->sock, "\x1b[B", 3);
-                        st->last_cmd = 'v';
-                        st->last_key = 0;
-                        ui_draw(st);
-                        continue;
-                    }
-                    cmd = 'B'; arrow = 1; break;
+                    if (!g_arm_mode) { cmd = 'B'; } break;
                 case KEY_LEFT:
-                    if(g_draw_mode){
-                        (void)send_buf(st->sock, "\x1b[D", 3);
-                        st->last_cmd = '<';
-                        st->last_key = 0;
-                        ui_draw(st);
-                        continue;
-                    }
-                    cmd = 'L'; arrow = 1; break;
+                    if (!g_arm_mode) { cmd = 'L'; } break;
                 case KEY_RIGHT:
-                    if(g_draw_mode){
-                        (void)send_buf(st->sock, "\x1b[C", 3);
-                        st->last_cmd = '>';
-                        st->last_key = 0;
-                        ui_draw(st);
-                        continue;
-                    }
-                    cmd = 'R'; arrow = 1; break;
+                    if (!g_arm_mode) { cmd = 'R'; } break;
                 default:
-                    if (g_draw_mode && (ch == 'k' || ch == 'K')){
-                        (void)send_buf(st->sock, "kk", 2);
-                        st->last_cmd = 'k';
-                        st->last_key = (char)ch;
-                        ui_draw(st);
-                        continue;
-                    }
                     if (ch >= 0 && ch <= 255) cmd = map_key(km, (unsigned char)ch, NULL, 0);
                     break;
             }
             if (cmd) {
-                // Toggle draw mode state locally when ~ is sent
-                if (cmd == '~') {
-                    g_draw_mode = !g_draw_mode;
+                if (cmd == '`') {
+                    g_arm_mode = !g_arm_mode;
+                    if (!g_arm_mode) g_cal_mode = false;
+                    ds_len = 0; clear_line_modes(st); sync_modes_to_state(st);
                 }
-                // In draw mode, Q exits draw mode rather than quitting client
-                if (g_draw_mode && cmd == 'Q') {
-                    g_draw_mode = false;
-                    // Still send Q to server to exit draw mode there
+                if (cmd == '~' && g_arm_mode) {
+                    g_cal_mode = !g_cal_mode;
+                    sync_modes_to_state(st);
                 }
-                st->last_key = arrow ? 0 : (char)((ch >= 0 && ch <= 255) ? ch : 0);
+                if (cmd == '#' && g_arm_mode) {
+                    g_draw_str_mode = true; g_cal_cmd_mode = false; sync_modes_to_state(st);
+                    ds_len = 0;
+                    if (send_char(st->sock, '#') != 0) return -1;
+                    st->last_cmd = '#';
+                    ui_draw(st);
+                    continue;
+                }
+                if (cmd == ':' && g_arm_mode) {
+                    g_cal_cmd_mode = true; g_draw_str_mode = false; sync_modes_to_state(st);
+                    ds_len = 0;
+                    if (send_char(st->sock, ':') != 0) return -1;
+                    st->last_cmd = ':';
+                    ui_draw(st);
+                    continue;
+                }
                 st->last_cmd = cmd;
+                st->last_key = (char)((ch >= 0 && ch <= 255) ? ch : 0);
                 ui_draw(st);
-                if (send_char(st->sock, cmd) != 0) return -1; // treat as drop
-                if (cmd == 'Q' && !g_draw_mode) return 1; // user quit (only if not in draw mode)
+                if (send_char(st->sock, cmd) != 0) return -1;
+                if (cmd == 'Q') return 1; // user quit in any mode
             }
         }
 #else
@@ -566,24 +605,50 @@ static int interactive_session(AppState *st, const KeyMap *km) {
             unsigned char ch;
             while (kbd_read_raw(&ch)) {
                 static unsigned char esc_buf2[8]; static size_t esc_len2 = 0; static bool in_esc2 = false;
+                if (g_draw_str_mode) {
+                    if (ch == '\r' || ch == '\n') {
+                        if (send_char(st->sock, '\n') != 0) return -1;
+                        g_draw_str_mode = false; st->draw_str_mode = false;
+                        ds_len = 0;
+                        printf("\n[Draw sent]\n");
+                    } else if (ch == 27) {
+                        if (send_char(st->sock, '\n') != 0) return -1;
+                        g_draw_str_mode = false; st->draw_str_mode = false;
+                        ds_len = 0;
+                        printf("\n[Draw canceled]\n");
+                    } else if (ch >= 0x20 && ch <= 0x7e && ds_len < (int)(sizeof(ds_buf)-1)) {
+                        ds_buf[ds_len++] = (char)ch;
+                        if (send_char(st->sock, (char)ch) != 0) return -1;
+                        putchar((char)ch); fflush(stdout);
+                    }
+                    continue;
+                }
                 if (!in_esc2) {
                     if (ch == '\x1b') { in_esc2 = true; esc_len2 = 0; continue; }
                     char cmd = map_key(km, ch, NULL, 0);
                     if (cmd) {
-                        if (cmd == '~') g_draw_mode = !g_draw_mode;
-                        if (g_draw_mode && cmd == 'Q') g_draw_mode = false;
-                        st->last_key = (char)ch;
-                        st->last_cmd = cmd;
+                        if (cmd == '`') {
+                            g_arm_mode = !g_arm_mode; if (!g_arm_mode) g_cal_mode = false;
+                            ds_len = 0; clear_line_modes(st); sync_modes_to_state(st);
+                            printf("\n[%s]\n", g_arm_mode ? "ARM MODE ON" : "MOTOR MODE ON");
+                        }
+                        if (cmd == '#' && g_arm_mode) {
+                            g_draw_str_mode = true; st->draw_str_mode = true;
+                            ds_len = 0;
+                            if (send_char(st->sock, '#') != 0) return -1;
+                            printf("\nDraw> "); fflush(stdout);
+                            continue;
+                        }
+                        st->last_key = (char)ch; st->last_cmd = cmd;
                         if (send(st->sock, &cmd, 1, 0) != 1) return -1;
-                        if (cmd == 'Q' && !g_draw_mode) return 1;
+                        if (cmd == 'Q') return 1;
                     }
                 } else {
                     if (esc_len2 < sizeof(esc_buf2)) esc_buf2[esc_len2++] = ch;
                     if (esc_len2 >= 2) {
                         char cmd = map_key(km, '\x1b', esc_buf2, esc_len2);
                         if (cmd) {
-                            st->last_key = 0; // arrow/escape-originated
-                            st->last_cmd = cmd;
+                            st->last_key = 0; st->last_cmd = cmd;
                             if (send(st->sock, &cmd, 1, 0) != 1) return -1;
                         }
                         in_esc2 = false; esc_len2 = 0;
@@ -727,9 +792,12 @@ static void uyvy_to_rgb565_color_downscale(const TrackState *ts, uint16_t *out, 
             int R = (298 * C + 409 * V + 128) >> 8;
             int G = (298 * C - 100 * U - 208 * V + 128) >> 8;
             int B = (298 * C + 516 * U + 128) >> 8;
-            if (R < 0) R = 0; if (R > 255) R = 255;
-            if (G < 0) G = 0; if (G > 255) G = 255;
-            if (B < 0) B = 0; if (B > 255) B = 255;
+            if (R < 0) R = 0;
+            if (R > 255) R = 255;
+            if (G < 0) G = 0;
+            if (G > 255) G = 255;
+            if (B < 0) B = 0;
+            if (B > 255) B = 255;
             uint16_t r5 = (uint16_t)(R >> 3);
             uint16_t g6 = (uint16_t)(G >> 2);
             uint16_t b5 = (uint16_t)(B >> 3);
@@ -903,37 +971,57 @@ static int interactive_session_trk(AppState *st, const KeyMap *km, TrackState *t
             }
         }
 
-        // Keyboard handling (same as before)
+        // Keyboard handling
 #ifndef NO_CURSES
         for (;;) {
             int ch = ui_get_key();
             if (ch == ERR) break;
-            char cmd = 0; int arrow = 0;
+            char cmd = 0;
+
+            // Draw-string accumulation (arm mode, after '#' was pressed)
+            if (g_draw_str_mode) {
+                if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
+                    if (send_char(st->sock, '\n') != 0) { close_video(ts); return -1; }
+                    g_draw_str_mode = false; st->draw_str_mode = false;
+                    st->last_cmd = '\n';
+                    ui_draw(st);
+                } else if (ch == 27 || ch == KEY_BACKSPACE || ch == 127) {
+                    if (send_char(st->sock, '\n') != 0) { close_video(ts); return -1; }
+                    g_draw_str_mode = false; st->draw_str_mode = false;
+                    ui_draw(st);
+                } else if (ch >= 0x20 && ch <= 0x7e) {
+                    if (send_char(st->sock, (char)ch) != 0) { close_video(ts); return -1; }
+                }
+                continue;
+            }
+
             switch (ch) {
-                case KEY_UP: cmd = 'F'; arrow = 1; break;
-                case KEY_DOWN: cmd = 'B'; arrow = 1; break;
-                case KEY_LEFT: cmd = 'L'; arrow = 1; break;
-                case KEY_RIGHT: cmd = 'R'; arrow = 1; break;
-                // Runtime toggles (only when not in draw mode)
+                case KEY_UP:
+                    if (!g_arm_mode) { cmd = 'F'; } break;
+                case KEY_DOWN:
+                    if (!g_arm_mode) { cmd = 'B'; } break;
+                case KEY_LEFT:
+                    if (!g_arm_mode) { cmd = 'L'; } break;
+                case KEY_RIGHT:
+                    if (!g_arm_mode) { cmd = 'R'; } break;
+                // Runtime toggles only in motor mode
                 case 't': case 'T':
-                    if (!g_draw_mode) {
+                    if (!g_arm_mode) {
                         ts->auto_send = !ts->auto_send;
                         mvprintw(8, 0, "Auto: %s        ", ts->auto_send ? "ON" : "OFF");
                         refresh();
                         continue;
                     }
-                    // In draw mode, pass 't' through for letter drawing
                     cmd = map_key(km, (unsigned char)ch, NULL, 0);
                     break;
                 case 'v': case 'V':
-                    if (!g_draw_mode) {
+                    if (!g_arm_mode) {
                         ts->stream_st7735 = !ts->stream_st7735;
                         if (ts->stream_st7735 && ts->vsock < 0) (void)ensure_video_socket(ts, st->ip);
                         mvprintw(9, 0, "Video: %s        ", ts->stream_st7735 ? "ON" : "OFF");
                         refresh();
                         continue;
                     }
-                    // In draw mode, pass 'v' through for letter drawing
                     cmd = map_key(km, (unsigned char)ch, NULL, 0);
                     break;
                 default:
@@ -941,13 +1029,33 @@ static int interactive_session_trk(AppState *st, const KeyMap *km, TrackState *t
                     break;
             }
             if (cmd) {
-                if (cmd == '~') g_draw_mode = !g_draw_mode;
-                if (g_draw_mode && cmd == 'Q') g_draw_mode = false;
-                st->last_key = arrow ? 0 : (char)((ch >= 0 && ch <= 255) ? ch : 0);
+                if (cmd == '`') {
+                    g_arm_mode = !g_arm_mode; if (!g_arm_mode) g_cal_mode = false;
+                    clear_line_modes(st); sync_modes_to_state(st);
+                }
+                if (cmd == '~' && g_arm_mode) {
+                    g_cal_mode = !g_cal_mode;
+                    sync_modes_to_state(st);
+                }
+                if (cmd == '#' && g_arm_mode) {
+                    g_draw_str_mode = true; g_cal_cmd_mode = false; sync_modes_to_state(st);
+                    if (send_char(st->sock, '#') != 0) { close_video(ts); return -1; }
+                    st->last_cmd = '#';
+                    ui_draw(st);
+                    continue;
+                }
+                if (cmd == ':' && g_arm_mode) {
+                    g_cal_cmd_mode = true; g_draw_str_mode = false; sync_modes_to_state(st);
+                    if (send_char(st->sock, ':') != 0) { close_video(ts); return -1; }
+                    st->last_cmd = ':';
+                    ui_draw(st);
+                    continue;
+                }
+                st->last_key = (char)((ch >= 0 && ch <= 255) ? ch : 0);
                 st->last_cmd = cmd;
                 ui_draw(st);
                 if (send(st->sock, &cmd, 1, 0) != 1) { close_video(ts); return -1; }
-                if (cmd == 'Q' && !g_draw_mode) { close_video(ts); return 1; }
+                if (cmd == 'Q') { close_video(ts); return 1; }
             }
         }
 #else
@@ -955,43 +1063,35 @@ static int interactive_session_trk(AppState *st, const KeyMap *km, TrackState *t
             unsigned char ch;
             while (kbd_read_raw(&ch)) {
                 static unsigned char esc_buf2[8]; static size_t esc_len2 = 0; static bool in_esc2 = false;
-                if (!in_esc2) {
-                    if (ch == '\x1b') { in_esc2 = true; esc_len2 = 0; if(g_draw_mode){ if(send_char(st->sock, '\x1b')!=0) { close_video(ts); return -1; } } continue; }
-                    // Runtime toggles for NO_CURSES mode (only when not in draw mode)
-                    if (!g_draw_mode && (ch == 't' || ch == 'T')) { ts->auto_send = !ts->auto_send; printf("\n[Auto %s]\n", ts->auto_send?"ON":"OFF"); continue; }
-                    if (!g_draw_mode && (ch == 'v' || ch == 'V')) { ts->stream_st7735 = !ts->stream_st7735; if (ts->stream_st7735 && ts->vsock < 0) (void)ensure_video_socket(ts, st->ip); printf("\n[Video %s]\n", ts->stream_st7735?"ON":"OFF"); continue; }
-                    if (g_draw_mode && (ch == 'k' || ch == 'K')) {
-                        if (send_buf(st->sock, "kk", 2) != 0) { close_video(ts); return -1; }
-                        st->last_key = (char)ch;
-                        st->last_cmd = 'k';
-                        continue;
-                    }
-                    if (g_draw_mode) {
-                        // Pass raw bytes through so ESC sequences reach the robot
+                // Draw-string accumulation
+                if (g_draw_str_mode) {
+                    if (ch == '\r' || ch == '\n') {
+                        if (send_char(st->sock, '\n') != 0) { close_video(ts); return -1; }
+                        g_draw_str_mode = false; st->draw_str_mode = false; printf("\n[Draw sent]\n");
+                    } else if (ch == 27) {
+                        if (send_char(st->sock, '\n') != 0) { close_video(ts); return -1; }
+                        g_draw_str_mode = false; st->draw_str_mode = false; printf("\n[Draw canceled]\n");
+                    } else if (ch >= 0x20 && ch <= 0x7e) {
                         if (send_char(st->sock, (char)ch) != 0) { close_video(ts); return -1; }
-                        if (ch == 'Q' || ch == 'q') { g_draw_mode = false; }
-                        st->last_key = (char)ch;
-                        st->last_cmd = (char)ch;
-                        continue;
+                        putchar((char)ch); fflush(stdout);
                     }
+                    continue;
+                }
+                if (!in_esc2) {
+                    if (ch == '\x1b') { in_esc2 = true; esc_len2 = 0; continue; }
+                    // Runtime toggles only in motor mode
+                    if (!g_arm_mode && (ch == 't' || ch == 'T')) { ts->auto_send = !ts->auto_send; printf("\n[Auto %s]\n", ts->auto_send?"ON":"OFF"); continue; }
+                    if (!g_arm_mode && (ch == 'v' || ch == 'V')) { ts->stream_st7735 = !ts->stream_st7735; if (ts->stream_st7735 && ts->vsock < 0) (void)ensure_video_socket(ts, st->ip); printf("\n[Video %s]\n", ts->stream_st7735?"ON":"OFF"); continue; }
                     char cmd = map_key(km, ch, NULL, 0);
                     if (cmd) {
-                        if (cmd == '~') { g_draw_mode = !g_draw_mode; printf("\n[DrawMode %s]\n", g_draw_mode?"ON":"OFF"); }
-                        if (g_draw_mode && cmd == 'Q') g_draw_mode = false;
-                        st->last_key = (char)ch;
-                        st->last_cmd = cmd;
+                        if (cmd == '`') { g_arm_mode = !g_arm_mode; st->arm_mode = g_arm_mode; g_draw_str_mode = false; st->draw_str_mode = false; printf("\n[%s]\n", g_arm_mode?"ARM MODE ON":"MOTOR MODE ON"); }
+                        if (cmd == '#' && g_arm_mode) { g_draw_str_mode = true; st->draw_str_mode = true; if (send_char(st->sock, '#') != 0) { close_video(ts); return -1; } printf("\nDraw> "); fflush(stdout); continue; }
+                        st->last_key = (char)ch; st->last_cmd = cmd;
                         if (send_char(st->sock, cmd) != 0) { close_video(ts); return -1; }
-                        if (cmd == 'Q' && !g_draw_mode) { close_video(ts); return 1; }
+                        if (cmd == 'Q') { close_video(ts); return 1; }
                     }
                 } else {
                     if (esc_len2 < sizeof(esc_buf2)) esc_buf2[esc_len2++] = ch;
-                    if (g_draw_mode) {
-                        // forward escape sequence bytes as-is
-                        if (send_char(st->sock, (char)ch) != 0) { close_video(ts); return -1; }
-                        if (esc_len2 >= 2 && esc_buf2[0] != '[') { in_esc2 = false; esc_len2 = 0; }
-                        if (esc_len2 >= 2 && (esc_buf2[1]=='A'||esc_buf2[1]=='B'||esc_buf2[1]=='C'||esc_buf2[1]=='D')) { in_esc2 = false; esc_len2 = 0; }
-                        continue;
-                    }
                     if (esc_len2 >= 2) {
                         char cmd = map_key(km, '\x1b', esc_buf2, esc_len2);
                         if (cmd) {
@@ -1133,6 +1233,10 @@ int main(int argc, char **argv) {
 
     // One-shot mode: simple connect/send/close; minimal reconnect (one retry)
     if (cmdstr) {
+        g_arm_mode = false;
+        g_draw_str_mode = false;
+        g_cal_mode = false;
+        g_cal_cmd_mode = false;
         KeyMap km; keymap_init_defaults(&km);
         // Apply any --map arguments
         for (int i = 2; i < argc; ++i) {
@@ -1149,10 +1253,28 @@ int main(int argc, char **argv) {
                 sock = connect_with_timeout(ip, port, 5);
             }
             while (idx < len) {
-                char cmd = map_key(&km, (unsigned char)cmdstr[idx], NULL, 0);
-                if (!cmd) cmd = cmdstr[idx];
+                unsigned char raw = (unsigned char)cmdstr[idx];
+                char cmd = map_key(&km, raw, NULL, 0);
+                if (!cmd) cmd = (char)raw;
                 ssize_t n = send(sock, &cmd, 1, 0);
                 if (n != 1) { close(sock); sock = -1; attempts++; break; }
+                if (cmd == '`') {
+                    g_arm_mode = !g_arm_mode;
+                    if (!g_arm_mode) g_cal_mode = false;
+                    g_draw_str_mode = false;
+                    g_cal_cmd_mode = false;
+                } else if (g_arm_mode && cmd == '~') {
+                    g_cal_mode = !g_cal_mode;
+                } else if (g_arm_mode && cmd == '#') {
+                    g_draw_str_mode = true;
+                    g_cal_cmd_mode = false;
+                } else if (g_arm_mode && cmd == ':') {
+                    g_cal_cmd_mode = true;
+                    g_draw_str_mode = false;
+                } else if ((g_draw_str_mode || g_cal_cmd_mode) && cmd == '\n') {
+                    g_draw_str_mode = false;
+                    g_cal_cmd_mode = false;
+                }
                 idx++;
             }
         }
@@ -1165,8 +1287,11 @@ int main(int argc, char **argv) {
     }
 
     // Interactive mode with optional tracking + auto-reconnect
-    AppState st = { .ip = ip, .port = port, .sock = -1, .reconnects = 0, .last_cmd = 0, .last_key = 0, .connected = false, .draw_mode = false };
-    g_draw_mode = false; // reset global draw mode state
+    AppState st = { .ip = ip, .port = port, .sock = -1, .reconnects = 0, .last_cmd = 0, .last_key = 0, .connected = false, .arm_mode = false, .draw_str_mode = false, .cal_mode = false, .cal_cmd_mode = false };
+    g_arm_mode = false;
+    g_draw_str_mode = false;
+    g_cal_mode = false;
+    g_cal_cmd_mode = false;
     KeyMap km; keymap_init_defaults(&km);
     // Apply --map arguments for interactive mode
     int map_start = ip_provided ? ((argc >= 3 && argv[2][0] != '-') ? 3 : 2) : 1;

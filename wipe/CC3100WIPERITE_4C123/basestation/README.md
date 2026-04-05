@@ -7,6 +7,7 @@ This is a simple TCP client that connects to the TM4C/CC3100 robot server (from 
 - Interactive control with WASD and Arrow keys
 - ncurses TUI shows connection status, last command, and server messages
 - Auto-reconnect on socket drop with exponential backoff
+- Arm-mode support for pen, eraser, and TCP calibration commands
 - One-shot mode to send a command string and exit (`-c`)
 - Prints any responses from the server (e.g., greeting or "Bye")
  - Customizable key bindings via `--map key:CMD` (e.g., `--map s:S --map b:Z`)
@@ -77,7 +78,34 @@ You can remap keys to specific single-letter commands using `--map key:CMD` (rep
 ```
 
 - Maps `s` to Stop (`S`) and `b`/`B` to `Z` (a custom command your TM4C already recognizes). By default, this client maps space to `H` (Stop) and `b/B` to `S` (Square).
-- Valid CMD values: `F B L R S U D 8 C Z Q`.
+- Valid CMD values: `F B L R S U D 8 C Z Q H P V N M X G ~`.
+
+
+### Arm mode and TCP calibration
+After entering arm mode with backtick (`), the client now supports:
+
+- `W/S` base
+- `A/D` arm
+- `J/K` pen
+- `N/M` eraser
+- `~` toggle calibration mode
+- `Z/X` base zero adjust (while calibration mode is active)
+- `C/G` arm zero adjust (while calibration mode is active)
+- `:show`, `:zero base 93`, `:save`, etc. as line-based calibration commands
+
+Examples:
+
+```sh
+./wiperite_client 192.168.1.47 -c "`~:show
+"
+./wiperite_client 192.168.1.47 -c "`~:zero base 93
+:zero arm 88
+:save
+"
+```
+
+In interactive mode, type `:` in arm mode to begin a calibration command, then press Enter.
+Type `#` in arm mode to send a draw string, then press Enter.
 
 ## OV7670 Whiteboard Tracking 
 The client can read the OV7670 UYVY stream (e.g., via Xillybus on Zynq) and compute a centroid of dark pixels on a white background to track the robot on a whiteboard. It can optionally send guidance commands automatically to keep the robot within the frame center.

@@ -3,101 +3,60 @@
 
 #include <stdint.h>
 
-// =====================================================================
-// Writing Arm Controller for WIPERITE
-// Controls: Base servo (rotation), Arm servo (reach), 
-//           Pen linear actuator, Eraser linear actuator
-// =====================================================================
+#define WRITING_ARM_BASE_CH   0
+#define WRITING_ARM_ARM_CH    1
+#define WRITING_ARM_PEN_CH    2
+#define WRITING_ARM_ERASER_CH 3
 
-// Channel assignments (configurable in writing_arm.c)
-#define WARM_CH_BASE      0   // Base rotation servo (0-180 degrees)
-#define WARM_CH_ARM       1   // Arm extension servo (0-180 degrees)
-#define WARM_CH_PEN       2   // Pen up/down linear actuator
-#define WARM_CH_ERASER    3   // Eraser up/down linear actuator
-
-// Tool selection
-typedef enum {
-    TOOL_NONE = 0,
-    TOOL_PEN,
-    TOOL_ERASER
-} WritingTool_t;
-
-// Writing state
-typedef struct {
-    int16_t base_angle;      // Current base angle (degrees)
-    int16_t arm_angle;       // Current arm angle (degrees)
-    uint8_t pen_down;        // 1 if pen is down
-    uint8_t eraser_down;     // 1 if eraser is down
-    WritingTool_t active_tool;
-} WritingArmState_t;
-
-// Point in arm coordinate space (angles)
-typedef struct {
-    int16_t base;   // Base angle (0-180)
-    int16_t arm;    // Arm angle (0-180)
-} ArmPoint_t;
-
-// =====================================================================
-// Core Initialization & Configuration
-// =====================================================================
 void WritingArm_Init(uint8_t pca_addr);
-void WritingArm_SetServoLimits(uint8_t channel, uint16_t min_us, uint16_t max_us);
-WritingArmState_t WritingArm_GetState(void);
+void WritingArm_Home(void);
 
-// =====================================================================
-// Low-Level Servo Control
-// =====================================================================
-void WritingArm_SetServoUs(uint8_t channel, uint16_t pulse_us);
-void WritingArm_SetServoAngle(uint8_t channel, int16_t angle_deg);
+void WritingArm_SetJointCalibration(int16_t base_zero_deg, int16_t arm_zero_deg,
+                                    int8_t base_sign, int8_t arm_sign);
+void WritingArm_GetJointCalibration(int16_t *base_zero_deg, int16_t *arm_zero_deg,
+                                    int8_t *base_sign, int8_t *arm_sign);
+void WritingArm_SetToolCalibration(int16_t pen_up_deg, int16_t pen_down_deg,
+                                   int16_t eraser_up_deg, int16_t eraser_down_deg);
+void WritingArm_GetToolCalibration(int16_t *pen_up_deg, int16_t *pen_down_deg,
+                                   int16_t *eraser_up_deg, int16_t *eraser_down_deg);
+void WritingArm_SetHomeAngles(int16_t base_deg, int16_t arm_deg);
+void WritingArm_GetHomeAngles(int16_t *base_deg, int16_t *arm_deg);
 
-// =====================================================================
-// Tool Control (Pen & Eraser)
-// =====================================================================
 void WritingArm_PenUp(void);
 void WritingArm_PenDown(void);
 void WritingArm_EraserUp(void);
 void WritingArm_EraserDown(void);
-void WritingArm_AllToolsUp(void);
-void WritingArm_SelectTool(WritingTool_t tool);
 
-// =====================================================================
-// Movement Commands
-// =====================================================================
-void WritingArm_Home(void);
 void WritingArm_MoveToAngles(int16_t base, int16_t arm);
-void WritingArm_MoveToAnglesSlow(int16_t base, int16_t arm, uint16_t step_delay_ms);
-void WritingArm_MoveTo(ArmPoint_t pt);
-void WritingArm_MoveToSlow(ArmPoint_t pt, uint16_t step_delay_ms);
+void WritingArm_SetServoUs(uint8_t channel, uint16_t pulse_us);
+void WritingArm_SetServoAngle(uint8_t channel, int16_t angle_deg);
+int16_t WritingArm_GetHomeBaseAngle(void);
+int16_t WritingArm_GetHomeArmAngle(void);
+int16_t WritingArm_GetPenUpAngle(void);
+int16_t WritingArm_GetEraserUpAngle(void);
 
-// =====================================================================
-// Drawing Primitives
-// =====================================================================
-void WritingArm_DrawLine(ArmPoint_t from, ArmPoint_t to, uint16_t step_delay_ms);
-void WritingArm_DrawArc(ArmPoint_t center, int16_t radius_deg, int16_t start_angle, 
-                        int16_t end_angle, uint16_t step_delay_ms);
-void WritingArm_Dot(ArmPoint_t pt, uint16_t dwell_ms);
-
-// =====================================================================
-// Letter Writing (simplified stroke-based letters)
-// =====================================================================
-void WritingArm_WriteChar(char c, ArmPoint_t origin, int16_t size);
-void WritingArm_WriteString(const char* str, ArmPoint_t origin, int16_t size, int16_t spacing);
-
-// =====================================================================
-// Calibration & Testing
-// =====================================================================
-void WritingArm_Calibrate(void);
 void WritingArm_ServoSweepTest(void);
-void WritingArm_DemoStrokes(void);
-void WritingArm_DemoSquare(void);
-void WritingArm_DemoLetters(void);
+//void WritingArm_ServoSweepTest(uint8_t channel, int16_t start_deg, int16_t end_deg, int16_t step_deg, uint32_t delay_each_ms);
 
-// Single-channel sweep (0..180..0) using stored limits
-void WritingArm_SweepChannel(uint8_t channel);
+// Draw a single character at the current baseline X offset (grid columns).
+// Uses a simple 5x7 dot font mapped into base/arm angles.
+void WritingArm_DrawChar(char c, int x_origin);
 
-// =====================================================================
-// Debug/Diagnostic
-// =====================================================================
-void WritingArm_PrintState(void);
+// Internal helper: draw a character at a specific grid (x,y) origin. Exposed
+// for testing and diagnostic purposes.
+void WritingArm_DrawCharAt(char c, int x0, int y0);
+
+// Draw a NUL-terminated string starting at baseline X origin.
+void WritingArm_DrawString(const char *s, int x_origin);
+
+// Text buffer API: queue/clear/flush. Queue will append strings to an
+// internal buffer that WritingArm_WriteBuffer will lay out starting at the
+// paper top-left (0,0) and write left->right, top->bottom.
+void WritingArm_ClearTextBuffer(void);
+int  WritingArm_QueueText(const char *s);
+void WritingArm_WriteBuffer(void);
+
+// Diagnostic: print mapping samples (corners + center) over UART
+void WritingArm_DumpMappingSamples(void);
 
 #endif // WRITING_ARM_H_

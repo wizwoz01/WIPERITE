@@ -1,0 +1,77 @@
+WIPERITE ARM FIX NOTES
+======================
+
+What changed
+------------
+1. Kinematics now use calibrated joint-angle math instead of assuming
+   joint_angle = servo_angle - 90 for both links.
+2. Home position changed to a neutral calibrated default:
+      base = 90 deg
+      arm  = 90 deg
+3. Writing area reduced to a conservative box so first-pass writing is more
+   likely to stay in reach.
+4. Eraser channel is now exposed in arm mode over TCP:
+      N = eraser +5 deg
+      M = eraser -5 deg
+5. H/home now resets all four arm-related angles from writing_arm.c instead of
+   stale hard-coded values in main.c.
+
+Files changed
+-------------
+- writing_arm.h
+- writing_arm.c
+- main.c
+
+Controls in arm mode
+--------------------
+- `   toggle arm mode
+- W/S base servo
+- A/D elbow/arm servo
+- J/K pen servo
+- N/M eraser servo
+- H   home
+- P   print angles
+- V   dump mapping samples
+- #TEXT<enter> draw string
+
+Most important constants to tune on your real arm
+-------------------------------------------------
+File: writing_arm.c
+
+1. Servo joint zeroes
+   #define BASE_SERVO_ZERO_DEG   90
+   #define ARM_SERVO_ZERO_DEG    90
+
+2. Servo directions
+   #define BASE_SERVO_SIGN       1
+   #define ARM_SERVO_SIGN        1
+
+3. Pen and eraser endpoints
+   #define PEN_UP_ANGLE          180
+   #define PEN_DOWN_ANGLE         50
+   #define ERASER_UP_ANGLE         0
+   #define ERASER_DOWN_ANGLE      90
+
+4. Writing workspace box
+   #define WRITING_BOX_WIDTH_MM   140.0f
+   #define WRITING_BOX_HEIGHT_MM   80.0f
+   #define WRITING_BOX_RIGHT_MM   -35.0f
+   #define WRITING_BOX_BOTTOM_MM   55.0f
+
+Recommended bring-up order
+--------------------------
+1. Enter arm mode.
+2. Verify W/S moves only shoulder.
+3. Verify A/D moves only elbow.
+4. Verify J/K moves only pen.
+5. Verify N/M moves only eraser.
+6. Tune BASE_SERVO_ZERO_DEG and ARM_SERVO_ZERO_DEG until a neutral pose is safe.
+7. Tune BASE_SERVO_SIGN and ARM_SERVO_SIGN if movement is mirrored.
+8. Only then test #HI or another short word.
+
+Notes
+-----
+- This patch makes the math and command flow much more consistent, but your
+  exact servo zero points still need real-world calibration.
+- Full-page ASCII writing will likely need a larger workspace and additional
+  path planning once calibration is stable.
