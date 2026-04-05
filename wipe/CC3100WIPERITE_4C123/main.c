@@ -94,9 +94,8 @@ ST7735 TFT uses SSI0 (PA2-PA5) plus DC on PA4 and RESET on PF0; I2C on PA6/PA7
 #include "LED.h"
 #include <string.h>
 #include <stdlib.h> // for atof
-#include <stdio.h>  // for snprintf
+#include <stdio.h>  // for snprintf/vsnprintf
 #include <stdarg.h>
-#include "ST7735.h"
 #include "../inc/tm4c123gh6pm.h"
 #include "bmps.h"
 #include "UART0.h"
@@ -231,10 +230,7 @@ static volatile uint8_t g_draw_mode    = 0; // 1 = collecting chars into draw bu
 static volatile uint8_t g_draw_pending = 0; // 1 = buffer ready to draw
 static char g_draw_buf[128];
 static int  g_draw_idx = 0;
-static volatile uint8_t g_cal_mode = 0;      // 1 = arm calibration mode over TCP
-static volatile uint8_t g_cal_cmd_mode = 0;  // 1 = collecting :command text
-static char g_cal_cmd_buf[96];
-static int  g_cal_cmd_idx = 0;
+static volatile uint8_t g_cal_mode = 0;      // 1 = lightweight arm calibration mode
 #define ARM_ANGLE_STEP 5
 /*
  * GLOBAL VARIABLES -- End
@@ -252,36 +248,11 @@ static int sockets_ensure_listening(int *pListenSock);
 static void socket_set_nonblocking(int sd);
 static void ui_render(int listenSock, int clientSock);
 
-
-typedef struct{
-  uint32_t magic;
-  uint32_t version;
-  int16_t base_zero_deg;
-  int16_t arm_zero_deg;
-  int16_t home_base_deg;
-  int16_t home_arm_deg;
-  int16_t pen_up_deg;
-  int16_t pen_down_deg;
-  int16_t eraser_up_deg;
-  int16_t eraser_down_deg;
-  int16_t base_sign;
-  int16_t arm_sign;
-  int16_t reserved[4];
-} ArmCalStore;
-
-#define ARM_CAL_EEPROM_MAGIC   0x41524D43u
-#define ARM_CAL_EEPROM_VERSION 1u
-#define ARM_CAL_EEPROM_ADDR    0u
-
 static void tcp_reply(int clientSock, const char *fmt, ...);
 static void arm_cal_sync_runtime_angles(void);
-static void arm_cal_send_help(int clientSock);
-static void arm_cal_show(int clientSock);
-static int arm_cal_save(int clientSock);
-static int arm_cal_load(int clientSock);
 static void arm_cal_defaults(void);
-static void arm_cal_apply_home_if_enabled(void);
-static void arm_cal_handle_line(int clientSock, const char *line);
+static void arm_cal_load_from_eeprom(void);
+static void arm_cal_save_to_eeprom(void);
 // Soft safety: auto-stop motors if no motion command arrives for a short time
 static volatile uint32_t g_motion_timeout_ms = 0; // countdown; when reaches 0 -> Stop
 // Define tighter motion watchdog timeouts to make manual commands momentary
@@ -335,32 +306,38 @@ static void arm_cal_defaults(void){
   arm_cal_sync_runtime_angles();
 }
 
-static void arm_cal_apply_home_if_enabled(void){
-  if(Board_Servos_IsEnabled()){
-    WritingArm_Home();
-  }
-  arm_cal_sync_runtime_angles();
-}
+typedef struct{
+  uint32_t magic;
+  uint32_t version;
+  int16_t base_zero_deg;
+  int16_t arm_zero_deg;
+  int16_t home_base_deg;
+  int16_t home_arm_deg;
+  int16_t pen_up_deg;
+  int16_t pen_down_deg;
+  int16_t eraser_up_deg;
+  int16_t eraser_down_deg;
+  int16_t base_sign;
+  int16_t arm_sign;
+} ArmCalStore;
 
-static int arm_cal_save(int clientSock){
+#define ARM_CAL_EEPROM_MAGIC   0x41524D43u
+#define ARM_CAL_EEPROM_VERSION 1u
+#define ARM_CAL_EEPROM_ADDR    0u
+
+static void arm_cal_save_to_eeprom(void){
   ArmCalStore cal;
-  int16_t base_zero = 90, arm_zero = 90;
+  int16_t base_zero = 0, arm_zero = 0, home_base = 0, home_arm = 0;
+  int16_t pen_up = 0, pen_down = 0, er_up = 0, er_down = 0;
   int8_t base_sign = 1, arm_sign = 1;
-  int16_t pen_up = 180, pen_down = 50, er_up = 0, er_down = 90;
-  int16_t home_base = 90, home_arm = 90;
-  long rc;
 
   SysCtlPeripheralEnable(SYSCTL_PERIPH_EEPROM0);
   while(!SysCtlPeripheralReady(SYSCTL_PERIPH_EEPROM0)){}
-  rc = EEPROMInit();
-  if(rc != EEPROM_INIT_OK){
-    tcp_reply(clientSock, "CAL save failed: EEPROM init rc=%ld\r\n", rc);
-    return -1;
-  }
+  if(EEPROMInit() != EEPROM_INIT_OK){ return; }
 
   WritingArm_GetJointCalibration(&base_zero, &arm_zero, &base_sign, &arm_sign);
-  WritingArm_GetToolCalibration(&pen_up, &pen_down, &er_up, &er_down);
   WritingArm_GetHomeAngles(&home_base, &home_arm);
+  WritingArm_GetToolCalibration(&pen_up, &pen_down, &er_up, &er_down);
 
   memset(&cal, 0, sizeof(cal));
   cal.magic = ARM_CAL_EEPROM_MAGIC;
@@ -375,162 +352,23 @@ static int arm_cal_save(int clientSock){
   cal.eraser_down_deg = er_down;
   cal.base_sign = base_sign;
   cal.arm_sign = arm_sign;
-
-  rc = EEPROMProgram((uint32_t*)&cal, ARM_CAL_EEPROM_ADDR, sizeof(cal));
-  if(rc != 0){
-    tcp_reply(clientSock, "CAL save failed: EEPROM program rc=%ld\r\n", rc);
-    return -1;
-  }
-  tcp_reply(clientSock, "CAL saved to EEPROM\r\n");
-  return 0;
+  EEPROMProgram((uint32_t*)&cal, ARM_CAL_EEPROM_ADDR, sizeof(cal));
 }
 
-static int arm_cal_load(int clientSock){
+static void arm_cal_load_from_eeprom(void){
   ArmCalStore cal;
-  long rc;
   SysCtlPeripheralEnable(SYSCTL_PERIPH_EEPROM0);
   while(!SysCtlPeripheralReady(SYSCTL_PERIPH_EEPROM0)){}
-  rc = EEPROMInit();
-  if(rc != EEPROM_INIT_OK){
-    tcp_reply(clientSock, "CAL load failed: EEPROM init rc=%ld\r\n", rc);
-    return -1;
-  }
-  rc = EEPROMRead((uint32_t*)&cal, ARM_CAL_EEPROM_ADDR, sizeof(cal));
-  if(rc != 0){
-    tcp_reply(clientSock, "CAL load failed: EEPROM read rc=%ld\r\n", rc);
-    return -1;
-  }
-  if(cal.magic != ARM_CAL_EEPROM_MAGIC || cal.version != ARM_CAL_EEPROM_VERSION){
-    tcp_reply(clientSock, "CAL load: no saved calibration found\r\n");
-    return -1;
-  }
+  if(EEPROMInit() != EEPROM_INIT_OK){ return; }
+  EEPROMRead((uint32_t*)&cal, ARM_CAL_EEPROM_ADDR, sizeof(cal));
+  if(cal.magic != ARM_CAL_EEPROM_MAGIC || cal.version != ARM_CAL_EEPROM_VERSION){ return; }
 
   WritingArm_SetJointCalibration(cal.base_zero_deg, cal.arm_zero_deg,
                                  (int8_t)cal.base_sign, (int8_t)cal.arm_sign);
   WritingArm_SetHomeAngles(cal.home_base_deg, cal.home_arm_deg);
   WritingArm_SetToolCalibration(cal.pen_up_deg, cal.pen_down_deg,
                                 cal.eraser_up_deg, cal.eraser_down_deg);
-  arm_cal_apply_home_if_enabled();
-  tcp_reply(clientSock, "CAL loaded from EEPROM\r\n");
-  return 0;
-}
-
-static void arm_cal_send_help(int clientSock){
-  tcp_reply(clientSock,
-    "CAL commands:\r\n"
-    ":show\r\n:save\r\n:load\r\n:defaults\r\n"
-    ":zero base <deg>\r\n:zero arm <deg>\r\n"
-    ":sign base <-1|1>\r\n:sign arm <-1|1>\r\n"
-    ":homebase <deg>\r\n:homearm <deg>\r\n:homehere\r\n"
-    ":penup <deg>\r\n:pendown <deg>\r\n"
-    ":eraserup <deg>\r\n:eraserdown <deg>\r\n"
-    ":test base|arm|pen|eraser <deg>\r\n"
-    ":nudge base|arm|pen|eraser <delta>\r\n");
-}
-
-static void arm_cal_show(int clientSock){
-  int16_t base_zero = 0, arm_zero = 0, home_base = 0, home_arm = 0;
-  int16_t pen_up = 0, pen_down = 0, er_up = 0, er_down = 0;
-  int8_t base_sign = 1, arm_sign = 1;
-  WritingArm_GetJointCalibration(&base_zero, &arm_zero, &base_sign, &arm_sign);
-  WritingArm_GetToolCalibration(&pen_up, &pen_down, &er_up, &er_down);
-  WritingArm_GetHomeAngles(&home_base, &home_arm);
-  tcp_reply(clientSock,
-    "CAL base_zero=%d arm_zero=%d base_sign=%d arm_sign=%d home_base=%d home_arm=%d pen_up=%d pen_down=%d eraser_up=%d eraser_down=%d live_base=%d live_arm=%d live_pen=%d live_eraser=%d\r\n",
-    base_zero, arm_zero, base_sign, arm_sign, home_base, home_arm,
-    pen_up, pen_down, er_up, er_down,
-    g_baseAngle, g_armAngle, g_penAngle, g_eraserAngle);
-}
-
-static void arm_cal_handle_line(int clientSock, const char *line){
-  char work[96];
-  char *cmd;
-  char *arg1;
-  char *arg2;
-  char *p;
-  int value;
-  int16_t base_zero = 0, arm_zero = 0, home_base = 0, home_arm = 0;
-  int16_t pen_up = 0, pen_down = 0, er_up = 0, er_down = 0;
-  int8_t base_sign = 1, arm_sign = 1;
-
-  strncpy(work, line, sizeof(work)-1);
-  work[sizeof(work)-1] = '\0';
-  cmd = strtok(work, " 	");
-  if(!cmd){
-    tcp_reply(clientSock, "CAL empty command\r\n");
-    return;
-  }
-  for(p = cmd; *p; ++p){ if(*p >= 'A' && *p <= 'Z') *p = (char)(*p - 'A' + 'a'); }
-
-  if(strcmp(cmd, "help") == 0){ arm_cal_send_help(clientSock); return; }
-  if(strcmp(cmd, "show") == 0){ arm_cal_show(clientSock); return; }
-  if(strcmp(cmd, "save") == 0){ arm_cal_save(clientSock); return; }
-  if(strcmp(cmd, "load") == 0){ arm_cal_load(clientSock); return; }
-  if(strcmp(cmd, "defaults") == 0){ arm_cal_defaults(); arm_cal_apply_home_if_enabled(); tcp_reply(clientSock, "CAL defaults restored\r\n"); return; }
-  if(strcmp(cmd, "homehere") == 0){ WritingArm_SetHomeAngles((int16_t)g_baseAngle, (int16_t)g_armAngle); tcp_reply(clientSock, "CAL home set from current live angles\r\n"); return; }
-
-  arg1 = strtok(NULL, " 	");
-  arg2 = strtok(NULL, " 	");
-  if((strcmp(cmd, "zero") == 0 || strcmp(cmd, "sign") == 0 || strcmp(cmd, "test") == 0 || strcmp(cmd, "nudge") == 0) && (!arg1 || !arg2)){
-    tcp_reply(clientSock, "CAL missing arguments\r\n");
-    return;
-  }
-  if((strcmp(cmd, "homebase") == 0 || strcmp(cmd, "homearm") == 0 || strcmp(cmd, "penup") == 0 || strcmp(cmd, "pendown") == 0 || strcmp(cmd, "eraserup") == 0 || strcmp(cmd, "eraserdown") == 0) && !arg1){
-    tcp_reply(clientSock, "CAL missing value\r\n");
-    return;
-  }
-
-  WritingArm_GetJointCalibration(&base_zero, &arm_zero, &base_sign, &arm_sign);
-  WritingArm_GetToolCalibration(&pen_up, &pen_down, &er_up, &er_down);
-  WritingArm_GetHomeAngles(&home_base, &home_arm);
-
-  if(strcmp(cmd, "zero") == 0){
-    value = atoi(arg2);
-    if(strcmp(arg1, "base") == 0) base_zero = (int16_t)value;
-    else if(strcmp(arg1, "arm") == 0) arm_zero = (int16_t)value;
-    else { tcp_reply(clientSock, "CAL zero target must be base or arm\r\n"); return; }
-    WritingArm_SetJointCalibration(base_zero, arm_zero, base_sign, arm_sign);
-    tcp_reply(clientSock, "CAL zero updated\r\n");
-    return;
-  }
-  if(strcmp(cmd, "sign") == 0){
-    value = atoi(arg2);
-    value = (value < 0) ? -1 : 1;
-    if(strcmp(arg1, "base") == 0) base_sign = (int8_t)value;
-    else if(strcmp(arg1, "arm") == 0) arm_sign = (int8_t)value;
-    else { tcp_reply(clientSock, "CAL sign target must be base or arm\r\n"); return; }
-    WritingArm_SetJointCalibration(base_zero, arm_zero, base_sign, arm_sign);
-    tcp_reply(clientSock, "CAL sign updated\r\n");
-    return;
-  }
-  if(strcmp(cmd, "homebase") == 0){ WritingArm_SetHomeAngles((int16_t)atoi(arg1), home_arm); arm_cal_sync_runtime_angles(); tcp_reply(clientSock, "CAL home base updated\r\n"); return; }
-  if(strcmp(cmd, "homearm") == 0){ WritingArm_SetHomeAngles(home_base, (int16_t)atoi(arg1)); arm_cal_sync_runtime_angles(); tcp_reply(clientSock, "CAL home arm updated\r\n"); return; }
-  if(strcmp(cmd, "penup") == 0){ WritingArm_SetToolCalibration((int16_t)atoi(arg1), pen_down, er_up, er_down); arm_cal_sync_runtime_angles(); tcp_reply(clientSock, "CAL pen up updated\r\n"); return; }
-  if(strcmp(cmd, "pendown") == 0){ WritingArm_SetToolCalibration(pen_up, (int16_t)atoi(arg1), er_up, er_down); tcp_reply(clientSock, "CAL pen down updated\r\n"); return; }
-  if(strcmp(cmd, "eraserup") == 0){ WritingArm_SetToolCalibration(pen_up, pen_down, (int16_t)atoi(arg1), er_down); arm_cal_sync_runtime_angles(); tcp_reply(clientSock, "CAL eraser up updated\r\n"); return; }
-  if(strcmp(cmd, "eraserdown") == 0){ WritingArm_SetToolCalibration(pen_up, pen_down, er_up, (int16_t)atoi(arg1)); tcp_reply(clientSock, "CAL eraser down updated\r\n"); return; }
-  if(strcmp(cmd, "test") == 0){
-    value = atoi(arg2);
-    if(strcmp(arg1, "base") == 0){ g_baseAngle = value; WritingArm_SetServoAngle(WRITING_ARM_BASE_CH, (int16_t)g_baseAngle); }
-    else if(strcmp(arg1, "arm") == 0){ g_armAngle = value; WritingArm_SetServoAngle(WRITING_ARM_ARM_CH, (int16_t)g_armAngle); }
-    else if(strcmp(arg1, "pen") == 0){ g_penAngle = value; WritingArm_SetServoAngle(WRITING_ARM_PEN_CH, (int16_t)g_penAngle); }
-    else if(strcmp(arg1, "eraser") == 0){ g_eraserAngle = value; WritingArm_SetServoAngle(WRITING_ARM_ERASER_CH, (int16_t)g_eraserAngle); }
-    else { tcp_reply(clientSock, "CAL test target must be base arm pen or eraser\r\n"); return; }
-    tcp_reply(clientSock, "CAL test applied\r\n");
-    return;
-  }
-  if(strcmp(cmd, "nudge") == 0){
-    value = atoi(arg2);
-    if(strcmp(arg1, "base") == 0){ g_baseAngle += value; WritingArm_SetServoAngle(WRITING_ARM_BASE_CH, (int16_t)g_baseAngle); }
-    else if(strcmp(arg1, "arm") == 0){ g_armAngle += value; WritingArm_SetServoAngle(WRITING_ARM_ARM_CH, (int16_t)g_armAngle); }
-    else if(strcmp(arg1, "pen") == 0){ g_penAngle += value; WritingArm_SetServoAngle(WRITING_ARM_PEN_CH, (int16_t)g_penAngle); }
-    else if(strcmp(arg1, "eraser") == 0){ g_eraserAngle += value; WritingArm_SetServoAngle(WRITING_ARM_ERASER_CH, (int16_t)g_eraserAngle); }
-    else { tcp_reply(clientSock, "CAL nudge target must be base arm pen or eraser\r\n"); return; }
-    tcp_reply(clientSock, "CAL nudge applied\r\n");
-    return;
-  }
-
-  tcp_reply(clientSock, "CAL unknown command: %s\r\n", cmd);
+  arm_cal_sync_runtime_angles();
 }
 
 void Crash(uint32_t time){
@@ -576,9 +414,7 @@ int main(void){
   initClk();        // 16 MHz system clock
   UART_Init();      // Send data to PC, 115200 bps
   LED_Init();       // initialize LaunchPad I/O 
-  ST7735_InitR(INITR_REDTAB);
   UART_OutString((uint8_t*)"WiFi WIPERITE Control\n\r");
-  ST7735_OutString("WiFi WIPERITE Ctrl\n\r");
 
   // Initialize car control hardware 
   MotorControl_Init();
@@ -586,7 +422,7 @@ int main(void){
   // Initialize servo subsystem (PCA9685 via I2C). Starts sleeping.
   Board_Servos_Init();
   arm_cal_defaults();
-  arm_cal_load(-1);
+  arm_cal_load_from_eeprom();
   arm_cal_sync_runtime_angles();
   // Hold PWM pins in a quiet state handled elsewhere
   
@@ -613,7 +449,6 @@ int main(void){
   }
   g_wifi_connecting = 0;
   UART_OutString((uint8_t*)"Connected\n\r");
-  ST7735_OutString("Connected\n\r");
   g_ui_dirty = 1;
   // Initialize video listener on port 5001
   Video_Init(5001);
@@ -730,20 +565,6 @@ int main(void){
             continue;
           }
 
-          if(g_cal_cmd_mode){
-            if(c == '\r' || c == '\n'){
-              g_cal_cmd_buf[g_cal_cmd_idx] = '\0';
-              g_cal_cmd_mode = 0;
-              if(g_cal_cmd_idx > 0){
-                arm_cal_handle_line(ClientSock, g_cal_cmd_buf);
-              }
-              g_cal_cmd_idx = 0;
-            } else if(c >= 0x20 && g_cal_cmd_idx < (int)(sizeof(g_cal_cmd_buf) - 1)){
-              g_cal_cmd_buf[g_cal_cmd_idx++] = c;
-            }
-            continue;
-          }
-
           if(c=='\r' || c=='\n') continue;
           if(c == '\x1b'){
             g_rx_escape_state = 1;
@@ -777,7 +598,7 @@ int main(void){
               g_motion_timeout_ms = 0;
               LED_BlueOff();
               g_led_blue_pulse_ms = 0;
-              UART_OutString((uint8_t*)"ARM MODE ON (W/S=base, A/D=arm, J/K=pen, N/M=eraser, H=home, P=angles, V=map, ~=cal mode, :help, #<str>=draw)\r\n");
+              UART_OutString((uint8_t*)"ARM MODE ON (W/S=base, A/D=arm, J/K=pen, N/M=eraser, H=home, P=angles, V=map, ~=cal, #<str>=draw)\r\n");
             } else {
               UART_OutString((uint8_t*)"MOTOR MODE ON\r\n");
             }
@@ -801,8 +622,6 @@ int main(void){
             g_draw_pending = 0;
             g_draw_idx = 0;
             g_cal_mode = 0;
-            g_cal_cmd_mode = 0;
-            g_cal_cmd_idx = 0;
             g_last_cmd = 0;
             g_rx_count = 0;
             g_motion_timeout_ms = 0;
@@ -814,17 +633,14 @@ int main(void){
             continue;
           }
 
-          // Arm mode: '#' starts draw-string; ':' starts a calibration command line.
+          // Arm mode: '#' starts draw-string input.
           if(g_arm_mode){
             if(c == '#'){
               g_draw_mode = 1;
               g_draw_idx = 0;
             } else if(c == '~'){
               g_cal_mode = !g_cal_mode;
-              tcp_reply(ClientSock, g_cal_mode ? "CAL MODE ON (:help for commands)\r\n" : "CAL MODE OFF\r\n");
-            } else if(c == ':'){
-              g_cal_cmd_mode = 1;
-              g_cal_cmd_idx = 0;
+              tcp_reply(ClientSock, g_cal_mode ? "CAL MODE ON (Z/X base, C/G arm)\r\n" : "CAL MODE OFF\r\n");
             } else {
               cmdq_push((uint8_t)c);
               g_rx_count++;
@@ -971,6 +787,8 @@ int main(void){
               UART_OutUDec((uint32_t)g_armAngle);
               UART_OutString((uint8_t*)" PEN=");
               UART_OutUDec((uint32_t)g_penAngle);
+              UART_OutString((uint8_t*)" ERASER=");
+              UART_OutUDec((uint32_t)g_eraserAngle);
               UART_OutString((uint8_t*)"\r\n");
               // Send angles back to client over TCP
               char anglebuf[64];
@@ -987,6 +805,7 @@ int main(void){
                 int16_t bz=0, az=0; int8_t bs=1, as=1;
                 WritingArm_GetJointCalibration(&bz, &az, &bs, &as);
                 WritingArm_SetJointCalibration((int16_t)(bz - 1), az, bs, as);
+                arm_cal_save_to_eeprom();
                 tcp_reply(ClientSock, "CAL base_zero=%d\r\n", bz - 1);
               }
               break;
@@ -995,6 +814,7 @@ int main(void){
                 int16_t bz=0, az=0; int8_t bs=1, as=1;
                 WritingArm_GetJointCalibration(&bz, &az, &bs, &as);
                 WritingArm_SetJointCalibration((int16_t)(bz + 1), az, bs, as);
+                arm_cal_save_to_eeprom();
                 tcp_reply(ClientSock, "CAL base_zero=%d\r\n", bz + 1);
               }
               break;
@@ -1003,6 +823,7 @@ int main(void){
                 int16_t bz=0, az=0; int8_t bs=1, as=1;
                 WritingArm_GetJointCalibration(&bz, &az, &bs, &as);
                 WritingArm_SetJointCalibration(bz, (int16_t)(az - 1), bs, as);
+                arm_cal_save_to_eeprom();
                 tcp_reply(ClientSock, "CAL arm_zero=%d\r\n", az - 1);
               }
               break;
@@ -1011,6 +832,7 @@ int main(void){
                 int16_t bz=0, az=0; int8_t bs=1, as=1;
                 WritingArm_GetJointCalibration(&bz, &az, &bs, &as);
                 WritingArm_SetJointCalibration(bz, (int16_t)(az + 1), bs, as);
+                arm_cal_save_to_eeprom();
                 tcp_reply(ClientSock, "CAL arm_zero=%d\r\n", az + 1);
               }
               break;
@@ -1295,11 +1117,6 @@ void SimpleLinkNetAppEventHandler(SlNetAppEvent_t *pNetAppEvent){
         UART_OutUDec(b2); UART_OutChar('.');
         UART_OutUDec(b3); UART_OutChar('.');
         UART_OutUDec(b4); UART_OutString((uint8_t*)"\r\n");
-        ST7735_OutString("IP: ");
-		ST7735_OutUDec(b1); ST7735_OutChar('.');
-        ST7735_OutUDec(b2); ST7735_OutChar('.');
-        ST7735_OutUDec(b3); ST7735_OutChar('.');
-        ST7735_OutUDec(b4); ST7735_OutString("\r\n");
         
         /*
              * Information about the connected AP's ip, gateway, DNS etc
@@ -1444,80 +1261,8 @@ static void wifi_attempt_connect(void){
 
 // -------- UI renderer: clear screen and display connection/server status --------
 static void ui_render(int listenSock, int clientSock){
-  ST7735_FillScreen(ST7735_BLACK);
-  ST7735_SetTextColor(ST7735_WHITE);
-  ST7735_SetCursor(0,0);
-  ST7735_OutString("WIPERITE WiFi");
-
-  // WiFi status line
-  ST7735_SetCursor(0,2);
-  if(IS_CONNECTED(g_Status)){
-    ST7735_OutString("WiFi: Connected");
-  } else {
-    ST7735_OutString("WiFi: Disconnected");
-    ST7735_SetCursor(0,3);
-    ST7735_OutString("rc="); ST7735_OutUDec(g_last_disc_reason);
-  }
-
-  // IP line
-  ST7735_SetCursor(0,4);
-  if(IS_IP_AQUIRED(g_Status)){
-    ST7735_OutString("IP: ");
-    ST7735_OutUDec(g_ip_b1); ST7735_OutChar('.');
-    ST7735_OutUDec(g_ip_b2); ST7735_OutChar('.');
-    ST7735_OutUDec(g_ip_b3); ST7735_OutChar('.');
-    ST7735_OutUDec(g_ip_b4);
-  } else {
-    ST7735_OutString("IP: -");
-  }
-
-  // Server/listen state
-  ST7735_SetCursor(0,6);
-  if(listenSock >= 0){ ST7735_OutString("Server: Listening"); }
-  else { ST7735_OutString("Server: Idle"); }
-
-  ST7735_SetCursor(0,7);
-  if(clientSock >= 0){ ST7735_OutString("Client: Connected"); }
-  else { ST7735_OutString("Client: None"); }
-
-  // Gateway info
-  ST7735_SetCursor(0,8);
-  ST7735_OutString("GW: ");
-  if(IS_IP_AQUIRED(g_Status)){
-    ST7735_OutUDec(g_gw_b1); ST7735_OutChar('.');
-    ST7735_OutUDec(g_gw_b2); ST7735_OutChar('.');
-    ST7735_OutUDec(g_gw_b3); ST7735_OutChar('.');
-    ST7735_OutUDec(g_gw_b4);
-		ST7735_OutString("\r\n");
-  } else {
-    ST7735_OutString("-");
-		ST7735_OutString("\r\n");
-  }
-
-  // Reconnect/backoff info when not connected
-  if(!IS_CONNECTED(g_Status) || !IS_IP_AQUIRED(g_Status)){
-    ST7735_SetCursor(0,10);
-    ST7735_OutString("Retry in: ");
-    ST7735_OutUDec(g_reconnect_timer_ms);
-    ST7735_OutString(" ms");
-    ST7735_SetCursor(0,11);
-    ST7735_OutString("Attempts: ");
-    ST7735_OutUDec(g_reconnect_attempts);
-  }
-
-  // Last command line
-  ST7735_SetCursor(0,13);
-  ST7735_OutString("Last CMD: ");
-  if(clientSock >= 0 && g_last_cmd){
-    ST7735_OutChar(g_last_cmd);
-  } else {
-    ST7735_OutString("-");
-  }
-
-  // RX counter line
-  ST7735_SetCursor(0,14);
-  ST7735_OutString("RX: ");
-  ST7735_OutUDec(g_rx_count);
+  (void)listenSock;
+  (void)clientSock;
 }
 
 // -------- helper: set socket non-blocking --------

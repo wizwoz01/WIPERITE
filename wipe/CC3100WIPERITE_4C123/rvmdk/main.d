@@ -14,6 +14,6 @@
   ..\cc3100\simplelink\include\wlan_rx_filters.h ..\inc\hw_memmap.h \
   ..\inc\hw_types.h ..\driverlib\debug.h ..\driverlib\fpu.h \
   ..\driverlib\gpio.h ..\driverlib\pin_map.h ..\driverlib\rom.h \
-  ..\driverlib\sysctl.h ..\utils\cmdline.h application_commands.h LED.h \
-  ST7735.h ..\inc\tm4c123gh6pm.h bmps.h UART0.h motor.h PWM.h SysTick.h \
-  video.h Board_Servos.h writing_arm.h
+  ..\driverlib\sysctl.h ..\driverlib\eeprom.h ..\utils\cmdline.h \
+  application_commands.h LED.h ..\inc\tm4c123gh6pm.h bmps.h UART0.h \
+  motor.h PWM.h SysTick.h video.h Board_Servos.h writing_arm.h

@@ -66,8 +66,7 @@
 /* Conservative writing workspace. Start small and enlarge only after the
  * calibration is trustworthy. Coordinates are relative to the shoulder pivot:
  *   x = horizontal (negative is left of the base)
- *   y = vertical   (positive is above the base)
- */
+ *   y = vertical   (positive is above the base) */
 #define WRITING_BOX_WIDTH_MM   140.0f
 #define WRITING_BOX_HEIGHT_MM   80.0f
 #define WRITING_BOX_RIGHT_MM   -35.0f

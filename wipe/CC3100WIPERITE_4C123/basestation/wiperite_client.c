@@ -46,7 +46,6 @@ static volatile sig_atomic_t g_stop = 0;
 static bool g_arm_mode = false;  // Track if we're in arm servo mode (server toggled by backtick)
 static bool g_draw_str_mode = false; // accumulating a #<string> draw command
 static bool g_cal_mode = false;      // calibration mode on server (toggled by ~ while in arm mode)
-static bool g_cal_cmd_mode = false;  // accumulating a :<command> line for calibration
 
 // --- small send helpers ---
 static int send_buf(int sock, const char *buf, size_t len){
@@ -75,7 +74,6 @@ typedef struct {
     bool arm_mode;       // mirrors g_arm_mode; true = arm servo mode
     bool draw_str_mode;  // true = sending a #<string> draw command
     bool cal_mode;       // true = calibration mode active on server
-    bool cal_cmd_mode;   // true = sending a :<command> line
 } AppState;
 
 typedef struct {
@@ -224,7 +222,8 @@ static void usage(const char *prog) {
     fputs("  P                 -> Print current servo angles over UART\n", stderr);
     fputs("  V                 -> Dump angle-to-position mapping samples\n", stderr);
     fputs("  ~                 -> Toggle TCP calibration mode\n", stderr);
-    fputs("  :<cmd> Enter      -> Send calibration command (ex: :show, :zero base 93)\n", stderr);
+    fputs("  Z / X             -> Base calibration offset -/+\n", stderr);
+    fputs("  C / G             -> Arm calibration offset -/+\n", stderr);
     fputs("  #<string> Enter   -> Draw that string with the writing arm\n", stderr);
     fputs("  `                 -> Exit ARM mode, return to motor mode\n", stderr);
     fputs("  Q                 -> Quit (always works)\n\n", stderr);
@@ -295,10 +294,8 @@ static int send_line_mode_char(int sock, int ch){
 
 static void clear_line_modes(AppState *st) {
     g_draw_str_mode = false;
-    g_cal_cmd_mode = false;
     if (st) {
         st->draw_str_mode = false;
-        st->cal_cmd_mode = false;
     }
 }
 
@@ -307,7 +304,6 @@ static void sync_modes_to_state(AppState *st) {
     st->arm_mode = g_arm_mode;
     st->draw_str_mode = g_draw_str_mode;
     st->cal_mode = g_cal_mode;
-    st->cal_cmd_mode = g_cal_cmd_mode;
 }
 
 static char map_key(const KeyMap *km, unsigned char k, const unsigned char *esc_seq, size_t esc_len) {
@@ -327,7 +323,6 @@ static char map_key(const KeyMap *km, unsigned char k, const unsigned char *esc_
     // In arm mode: pass through servo step keys and draw/calibration triggers as-is
     if (g_arm_mode) {
         if (k == '#') return '#';
-        if (k == ':') return ':';
         if (k == '~') return '~';
         if (k == 'W' || k == 'w') return 'W';
         if (k == 'A' || k == 'a') return 'A';
@@ -375,17 +370,15 @@ static void ui_draw(const AppState *st) {
     erase();
     mvprintw(0, 0, "WIPERITE Base Station  |  Target %s:%u  |  Status: %s  |  Reconnects: %d  |  Mode: %s",
              st->ip, st->port, st->connected ? "CONNECTED" : "OFFLINE", st->reconnects,
-             g_arm_mode ? (g_cal_cmd_mode ? (g_cal_mode ? "ARM(CAL-LINE)" : "ARM(LINE)") : (g_draw_str_mode ? "ARM(DRAW)" : (g_cal_mode ? "ARM(CAL)" : "ARM"))) : "MOTOR");
+             g_arm_mode ? (g_draw_str_mode ? "ARM(DRAW)" : (g_cal_mode ? "ARM(CAL)" : "ARM")) : "MOTOR");
     mvhline(1, 0, '-', cols);
     if (g_arm_mode) {
         if (g_draw_str_mode) {
             mvprintw(2, 0, "ARM DRAW: type string and press Enter to draw -- ESC to cancel");
-        } else if (g_cal_cmd_mode) {
-            mvprintw(2, 0, "CAL CMD: type :command and press Enter -- ESC to cancel");
         } else if (g_cal_mode) {
-            mvprintw(2, 0, "ARM CAL: W/S base, A/D arm, J/K pen, N/M eraser, Z/X base0, C/G arm0, :cmd, ~=exit cal");
+            mvprintw(2, 0, "ARM CAL: W/S base, A/D arm, J/K pen, N/M eraser, Z/X base0, C/G arm0, ~=exit cal");
         } else {
-            mvprintw(2, 0, "ARM MODE: W/S=base, A/D=arm, J/K=pen, N/M=eraser, ~=cal, :cmd, #<str>Enter=draw | `=exit");
+            mvprintw(2, 0, "ARM MODE: W/S=base, A/D=arm, J/K=pen, N/M=eraser, ~=cal, #<str>Enter=draw | `=exit");
         }
     } else {
         mvprintw(2, 0, "MOTOR MODE: WASD/Arrows=move, Space=Stop, U/J speed, Q=quit | `=Enter ARM mode");
@@ -418,7 +411,6 @@ static void ui_draw(const AppState *st) {
         case 'X': label = "BaseZero+"; break;
         case 'G': label = "ArmZero+"; break;
         case '~': label = "ToggleCalMode"; break;
-        case ':': label = "CalCmdStart"; break;
         case '#': label = "DrawStrStart"; break;
         default:
             if (g_arm_mode && ((st->last_cmd == 'S') || (st->last_cmd == 's'))) { label = "Base-"; break; }
@@ -578,18 +570,10 @@ static int interactive_session(AppState *st, const KeyMap *km) {
                     sync_modes_to_state(st);
                 }
                 if (cmd == '#' && g_arm_mode) {
-                    g_draw_str_mode = true; g_cal_cmd_mode = false; sync_modes_to_state(st);
+                    g_draw_str_mode = true; sync_modes_to_state(st);
                     ds_len = 0;
                     if (send_char(st->sock, '#') != 0) return -1;
                     st->last_cmd = '#';
-                    ui_draw(st);
-                    continue;
-                }
-                if (cmd == ':' && g_arm_mode) {
-                    g_cal_cmd_mode = true; g_draw_str_mode = false; sync_modes_to_state(st);
-                    ds_len = 0;
-                    if (send_char(st->sock, ':') != 0) return -1;
-                    st->last_cmd = ':';
                     ui_draw(st);
                     continue;
                 }
@@ -1038,16 +1022,9 @@ static int interactive_session_trk(AppState *st, const KeyMap *km, TrackState *t
                     sync_modes_to_state(st);
                 }
                 if (cmd == '#' && g_arm_mode) {
-                    g_draw_str_mode = true; g_cal_cmd_mode = false; sync_modes_to_state(st);
+                    g_draw_str_mode = true; sync_modes_to_state(st);
                     if (send_char(st->sock, '#') != 0) { close_video(ts); return -1; }
                     st->last_cmd = '#';
-                    ui_draw(st);
-                    continue;
-                }
-                if (cmd == ':' && g_arm_mode) {
-                    g_cal_cmd_mode = true; g_draw_str_mode = false; sync_modes_to_state(st);
-                    if (send_char(st->sock, ':') != 0) { close_video(ts); return -1; }
-                    st->last_cmd = ':';
                     ui_draw(st);
                     continue;
                 }
@@ -1236,7 +1213,6 @@ int main(int argc, char **argv) {
         g_arm_mode = false;
         g_draw_str_mode = false;
         g_cal_mode = false;
-        g_cal_cmd_mode = false;
         KeyMap km; keymap_init_defaults(&km);
         // Apply any --map arguments
         for (int i = 2; i < argc; ++i) {
@@ -1262,18 +1238,12 @@ int main(int argc, char **argv) {
                     g_arm_mode = !g_arm_mode;
                     if (!g_arm_mode) g_cal_mode = false;
                     g_draw_str_mode = false;
-                    g_cal_cmd_mode = false;
                 } else if (g_arm_mode && cmd == '~') {
                     g_cal_mode = !g_cal_mode;
                 } else if (g_arm_mode && cmd == '#') {
                     g_draw_str_mode = true;
-                    g_cal_cmd_mode = false;
-                } else if (g_arm_mode && cmd == ':') {
-                    g_cal_cmd_mode = true;
+                } else if (g_draw_str_mode && cmd == '\n') {
                     g_draw_str_mode = false;
-                } else if ((g_draw_str_mode || g_cal_cmd_mode) && cmd == '\n') {
-                    g_draw_str_mode = false;
-                    g_cal_cmd_mode = false;
                 }
                 idx++;
             }
@@ -1287,11 +1257,10 @@ int main(int argc, char **argv) {
     }
 
     // Interactive mode with optional tracking + auto-reconnect
-    AppState st = { .ip = ip, .port = port, .sock = -1, .reconnects = 0, .last_cmd = 0, .last_key = 0, .connected = false, .arm_mode = false, .draw_str_mode = false, .cal_mode = false, .cal_cmd_mode = false };
+    AppState st = { .ip = ip, .port = port, .sock = -1, .reconnects = 0, .last_cmd = 0, .last_key = 0, .connected = false, .arm_mode = false, .draw_str_mode = false, .cal_mode = false };
     g_arm_mode = false;
     g_draw_str_mode = false;
     g_cal_mode = false;
-    g_cal_cmd_mode = false;
     KeyMap km; keymap_init_defaults(&km);
     // Apply --map arguments for interactive mode
     int map_start = ip_provided ? ((argc >= 3 && argv[2][0] != '-') ? 3 : 2) : 1;
